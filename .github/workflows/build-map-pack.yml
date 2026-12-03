@@ -1,4 +1,4 @@
-# Builds the offline UAE map pack (manifest.json + uae.pmtiles + fonts.zip) from the public OpenStreetMap-based
+# Builds the offline UAE map pack (manifest.json + uae.pmtiles + fonts.pack) from the public OpenStreetMap-based
 # Protomaps daily build, cut to the UAE. With "publish" it becomes a release of this repository, which every Ultra CRM
 # copy downloads from (releases/latest/download/manifest.json). Otherwise the files stay as a workflow artifact.
 name: build map pack
@@ -52,20 +52,36 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/protomaps/basemaps-assets.git assets
-          mkdir fonts
           for f in "Noto Sans Regular" "Noto Sans Medium" "Noto Sans Italic"; do
             test -d "assets/fonts/$f" || { echo "::error::font $f missing"; exit 1; }
-            cp -r "assets/fonts/$f" fonts/
           done
-          (cd fonts && zip -qr ../pack/fonts.zip .)
-          ls -l pack/fonts.zip
+          # One plain file (no zip needed on the servers that read it): a JSON line {"files": {path: [offset, length]}}, then the data.
+          python3 - <<'PY'
+          import json, os
+          names = ["Noto Sans Regular", "Noto Sans Medium", "Noto Sans Italic"]
+          index, blobs, off = {}, [], 0
+          for n in names:
+              for fn in sorted(os.listdir(f"assets/fonts/{n}")):
+                  if not fn.endswith(".pbf"):
+                      continue
+                  b = open(f"assets/fonts/{n}/{fn}", "rb").read()
+                  index[f"{n}/{fn}"] = [off, len(b)]
+                  blobs.append(b)
+                  off += len(b)
+          with open("pack/fonts.pack", "wb") as o:
+              o.write((json.dumps({"files": index}, separators=(",", ":")) + "\n").encode())
+              for b in blobs:
+                  o.write(b)
+          print(len(index), "glyph files,", off, "bytes")
+          PY
+          ls -l pack/fonts.pack
 
       - name: Manifest
         run: |
           set -euo pipefail
           cd pack
-          T=$(sha256sum uae.pmtiles | cut -d' ' -f1); F=$(sha256sum fonts.zip | cut -d' ' -f1)
-          printf '{"version":"%s","tiles":{"file":"uae.pmtiles","sha256":"%s"},"fonts":{"file":"fonts.zip","sha256":"%s"}}\n' "$BUILD" "$T" "$F" > manifest.json
+          T=$(sha256sum uae.pmtiles | cut -d' ' -f1); F=$(sha256sum fonts.pack | cut -d' ' -f1)
+          printf '{"version":"%s.%s","tiles":{"file":"uae.pmtiles","sha256":"%s"},"fonts":{"file":"fonts.pack","sha256":"%s"}}\n' "$BUILD" "$GITHUB_RUN_NUMBER" "$T" "$F" > manifest.json
           cat manifest.json
 
       - uses: actions/upload-artifact@v4
@@ -81,4 +97,4 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "map-$BUILD" pack/uae.pmtiles pack/fonts.zip pack/manifest.json -R "$REPO" -t "UAE map $BUILD" -n "OpenStreetMap data (c) OpenStreetMap contributors, ODbL. Built with Protomaps." --latest
+          gh release create "map-$BUILD-$GITHUB_RUN_NUMBER" pack/uae.pmtiles pack/fonts.pack pack/manifest.json -R "$REPO" -t "UAE map $BUILD (build $GITHUB_RUN_NUMBER)" -n "OpenStreetMap data (c) OpenStreetMap contributors, ODbL. Built with Protomaps." --latest
