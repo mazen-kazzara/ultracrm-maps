@@ -1,0 +1,84 @@
+# Builds the offline UAE map pack (manifest.json + uae.pmtiles + fonts.zip) from the public OpenStreetMap-based
+# Protomaps daily build, cut to the UAE. With "publish" it becomes a release of this repository, which every Ultra CRM
+# copy downloads from (releases/latest/download/manifest.json). Otherwise the files stay as a workflow artifact.
+name: build map pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the result as a release of this repository"
+        type: boolean
+        default: false
+      maxzoom:
+        description: "Highest zoom kept (15 is street level)"
+        default: "15"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p tools && cd tools
+          gh release download -R protomaps/go-pmtiles -p '*Linux_x86_64.tar.gz' -O pm.tgz
+          tar xzf pm.tgz pmtiles && ./pmtiles version
+
+      - name: Cut the UAE out of the newest Protomaps build
+        env:
+          MAXZOOM: ${{ inputs.maxzoom }}
+        run: |
+          set -euo pipefail
+          mkdir -p pack
+          for back in $(seq 0 12); do
+            d=$(date -u -d "-$back day" +%Y%m%d)
+            if curl -fsI "https://build.protomaps.com/$d.pmtiles" >/dev/null; then BUILD=$d; break; fi
+          done
+          test -n "${BUILD:-}" || { echo "::error::no Protomaps build found"; exit 1; }
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          # UAE bounding box (west,south,east,north), a little sea around the coast
+          ./tools/pmtiles extract "https://build.protomaps.com/$BUILD.pmtiles" pack/uae.pmtiles --bbox=51.4,22.4,56.6,26.2 --maxzoom="$MAXZOOM"
+          ./tools/pmtiles show pack/uae.pmtiles | head -20
+          ls -l pack/uae.pmtiles
+
+      - name: Label fonts (Latin + Arabic glyphs)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/protomaps/basemaps-assets.git assets
+          mkdir fonts
+          for f in "Noto Sans Regular" "Noto Sans Medium" "Noto Sans Italic"; do
+            test -d "assets/fonts/$f" || { echo "::error::font $f missing"; exit 1; }
+            cp -r "assets/fonts/$f" fonts/
+          done
+          (cd fonts && zip -qr ../pack/fonts.zip .)
+          ls -l pack/fonts.zip
+
+      - name: Manifest
+        run: |
+          set -euo pipefail
+          cd pack
+          T=$(sha256sum uae.pmtiles | cut -d' ' -f1); F=$(sha256sum fonts.zip | cut -d' ' -f1)
+          printf '{"version":"%s","tiles":{"file":"uae.pmtiles","sha256":"%s"},"fonts":{"file":"fonts.zip","sha256":"%s"}}\n' "$BUILD" "$T" "$F" > manifest.json
+          cat manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: map-pack-${{ env.BUILD }}
+          path: pack/
+          retention-days: 14
+
+      - name: Publish
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "map-$BUILD" pack/uae.pmtiles pack/fonts.zip pack/manifest.json -R "$REPO" -t "UAE map $BUILD" -n "OpenStreetMap data (c) OpenStreetMap contributors, ODbL. Built with Protomaps." --latest
